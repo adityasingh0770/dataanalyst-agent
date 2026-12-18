@@ -26,6 +26,14 @@ class FakeChat(BaseHTTPRequestHandler):
         FakeChat.seen.append(body)
         FakeChat.paths.append(self.path)
         message = FakeChat.script[len(FakeChat.seen) - 1]
+        if message.get("__status"):
+            data = json.dumps({"error": {"message": "model not found", "code": message["__status"]}}).encode()
+            self.send_response(message["__status"])
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         calls = bool(message.get("tool_calls"))
         data = json.dumps({
             "id": f"chatcmpl-{len(FakeChat.seen)}", "object": "chat.completion", "created": 0,
@@ -139,7 +147,7 @@ async def test_gemini_key_selects_gemini_and_survives_thought_signatures(fake_ch
     signed = {**tool_call(1, "list_tables"), "extra_content": {"google": {"thought_signature": "SIG123"}}}
     fake_chat.script = [{"tool_calls": [signed]}, {"content": "Done."}]
     async with AnalystAgent(max_steps=5) as agent:
-        assert (agent.provider, agent.model) == ("gemini", "gemini-2.5-flash")
+        assert (agent.provider, agent.model) == ("gemini", "gemini-3.5-flash-lite")
         a = await agent.ask("What tables exist?")
     assert a.text == "Done."
     assert fake_chat.auth[0] == "Bearer AIzaFakeKey"
@@ -154,3 +162,23 @@ async def test_tools_without_arguments_declare_no_parameters(fake_chat):
     fns = {t["function"]["name"]: t["function"] for t in fake_chat.seen[0]["tools"]}
     assert "parameters" not in fns["list_tables"]
     assert "parameters" in fns["run_sql"]
+
+
+async def test_retired_default_model_falls_back_but_explicit_model_does_not(fake_chat, monkeypatch):
+    monkeypatch.delenv("ANALYST_MODEL", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.fake")
+    fake_chat.script = [{"__status": 404}, {"__status": 404}, {"content": "hello"}]
+    async with AnalystAgent() as agent:
+        a = await agent.ask("hi")
+        assert a.text == "hello"
+        assert [r["model"] for r in fake_chat.seen] == [
+            "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
+        assert agent.model == "gemini-flash-lite-latest" and a.model == "gemini-flash-lite-latest"
+
+    # a model the user chose is never swapped silently
+    import openai
+    fake_chat.script, fake_chat.seen = [{"__status": 404}], []
+    async with AnalystAgent(model="my-chosen-model") as agent:
+        with pytest.raises(openai.NotFoundError):
+            await agent.ask("hi")
+    assert [r["model"] for r in fake_chat.seen] == ["my-chosen-model"]

@@ -25,11 +25,14 @@ import json
 import re
 import time
 
+import anthropic
+import openai
 from dotenv import load_dotenv
 
 from .. import agent as agent_mod
 from ..agent import AnalystAgent
 from ..config import ROOT
+from ..console import make_console_safe
 from ..providers import ProviderError
 from ..tools import QueryResult, ToolError, run_query, to_markdown
 from .questions import QUESTIONS
@@ -47,12 +50,30 @@ Analyst's answer:
 {answer}
 
 Is the analyst's answer correct? It must state every entity and number the question \
-asks for, consistent with the ground truth. Accept rounding and formatting differences \
-(for example "about 2.0 million" for 2,000,217, or 7.6% for 7.57) and extra correct \
-detail; reject wrong numbers, the wrong entity, a missing part of the question, or a \
-refusal to answer.
+asks for. Accept formatting differences (digit grouping, currency symbols, "14,205" vs \
+14205, 7.6% vs 7.57%) and extra correct detail. Numbers must agree with the ground truth \
+at the precision the analyst states: if it gives two decimals they must equal the ground \
+truth rounded to two decimals, while a coarser summary such as "about 2.0 million" or \
+"~5.05 Cr" is fine when it rounds correctly. Reject any other numeric difference, the \
+wrong entity, a missing part of the question, or a refusal to answer.
 
 Reply with CORRECT or INCORRECT on the first line, then one short sentence of reasoning."""
+
+
+TRANSIENT = (anthropic.RateLimitError, anthropic.APITimeoutError, anthropic.APIConnectionError,
+             openai.RateLimitError, openai.APITimeoutError, openai.APIConnectionError)
+
+
+async def ask_with_retry(agent: AnalystAgent, question: str, attempts: int = 3, cooldown: float = 45.0):
+    """Rate limits and timeouts are the provider's problem, not a wrong answer: wait and retry."""
+    for i in range(attempts):
+        try:
+            return await agent.ask(question)
+        except TRANSIENT as e:
+            if i == attempts - 1:
+                raise
+            print(f"   {type(e).__name__}; waiting {cooldown * (i + 1):.0f}s then retrying", flush=True)
+            await asyncio.sleep(cooldown * (i + 1))
 
 
 def run_data_checks(question: dict, sql_calls: list[str]) -> dict:
@@ -87,7 +108,7 @@ async def run(selected: list[dict], provider: str | None, model: str | None,
         for q in selected:
             agent.reset()  # every question starts from a clean context
             try:
-                ans = await agent.ask(q["question"])
+                ans = await ask_with_retry(agent, q["question"])
                 checks = run_data_checks(q, ans.sql_calls)
                 if use_judge:
                     correct, reason = await judge(agent, q["question"], checks["gold_table"], ans.text)
@@ -97,11 +118,12 @@ async def run(selected: list[dict], provider: str | None, model: str | None,
                            correct=correct, reason=reason, steps=len(ans.steps), sql_calls=ans.sql_calls,
                            seconds=round(ans.seconds, 1), input_tokens=ans.input_tokens,
                            output_tokens=ans.output_tokens, cost_usd=ans.cost_usd,
-                           data_found=checks["data_found"], last_call_match=checks["last_call_match"])
+                           data_found=checks["data_found"], last_call_match=checks["last_call_match"],
+                           error=False)
             except Exception as e:  # keep going; record the failure
                 row = dict(id=q["id"], tier=q["tier"], question=q["question"], correct=False,
                            reason=f"{type(e).__name__}: {e}", steps=0, seconds=0.0, cost_usd=None,
-                           data_found=False, last_call_match=False)
+                           data_found=False, last_call_match=False, error=True)
             rows.append(row)
             cost = f"${row['cost_usd']:.3f}" if row.get("cost_usd") is not None else "n/a"
             print(f"{'PASS' if row['correct'] else 'FAIL'} {row['id']} (tier {row['tier']}) "
@@ -120,18 +142,22 @@ def summarize(rows: list[dict], agent: AnalystAgent) -> dict:
     return {
         "provider": agent.provider, "model": agent.model, "questions": len(rows),
         "accuracy": round(sum(r["correct"] for r in rows) / n, 3),
+        "errors": sum(r["error"] for r in rows),   # provider failures, counted as wrong in accuracy
+        "accuracy_excluding_errors": round(
+            sum(r["correct"] for r in rows) / max(1, sum(not r["error"] for r in rows)), 3),
         "data_found_rate": round(sum(r["data_found"] for r in rows) / n, 3),
         "last_call_match_rate": round(sum(r["last_call_match"] for r in rows) / n, 3),
         "by_tier": by_tier,
         "avg_steps": round(sum(r["steps"] for r in rows) / n, 1),
         "avg_seconds": round(sum(r["seconds"] for r in rows) / n, 1),
         "avg_agent_cost_usd": round(sum(costs) / len(costs), 4) if costs else None,
-        "judge_model": agent.resolved.judge_model,
+        "judge_model": agent.backend.judge_model,
     }
 
 
 def main() -> None:
     load_dotenv()
+    make_console_safe()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tier", type=int, choices=[1, 2, 3])
     ap.add_argument("--ids", nargs="*")

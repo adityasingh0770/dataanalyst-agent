@@ -16,6 +16,7 @@ from typing import Any, Callable
 from anthropic import AsyncAnthropic
 from anthropic.lib.tools.mcp import async_mcp_tool
 from mcp import ClientSession, MCPError
+import openai
 from openai import AsyncOpenAI
 
 from .providers import Resolved
@@ -57,6 +58,13 @@ class Backend(ABC):
     async def complete(self, prompt: str) -> str:
         """One plain completion on the judge model (used by the eval)."""
 
+    @property
+    def judge_model(self) -> str:
+        return self.resolved.judge_model or self.model
+
+    @abstractmethod
+    async def list_models(self) -> list[str]: ...
+
 
 # ---------------------------------------------------------------- Anthropic
 
@@ -95,9 +103,12 @@ class AnthropicBackend(Backend):
 
     async def complete(self, prompt):
         msg = await self.client.messages.create(
-            model=self.resolved.judge_model, max_tokens=1000,
+            model=self.judge_model, max_tokens=1000,
             messages=[{"role": "user", "content": prompt}])
         return "".join(b.text for b in msg.content if b.type == "text").strip()
+
+    async def list_models(self):
+        return sorted([m.id async for m in self.client.models.list()])
 
 
 # ----------------------------------------------- OpenAI-compatible protocol
@@ -132,7 +143,11 @@ class OpenAICompatBackend(Backend):
     def __init__(self, resolved: Resolved):
         super().__init__(resolved)
         # Free tiers (Gemini, Groq, ...) rate-limit hard; the SDK backs off and honours Retry-After.
-        self.client = AsyncOpenAI(api_key=resolved.api_key, base_url=resolved.base_url, max_retries=6)
+        # The timeout is short because some models stall; the SDK default is 10 minutes.
+        self.client = AsyncOpenAI(api_key=resolved.api_key, base_url=resolved.base_url, max_retries=4,
+                                  timeout=float(os.environ.get("ANALYST_TIMEOUT_S", "90")))
+        # Only a model the user did NOT choose may be swapped for a working alternative.
+        self._fallbacks = [] if resolved.model_explicit else list(resolved.spec.fallback_models)
         self.session: ClientSession | None = None
         self.tools: list[dict] = []
 
@@ -145,6 +160,18 @@ class OpenAICompatBackend(Backend):
             if params.get("properties"):  # a tool with no arguments declares no parameters at all
                 fn["parameters"] = params
             self.tools.append({"type": "function", "function": fn})
+
+    async def _chat(self, model: str | None = None, **kwargs):
+        """chat.completions.create, retrying the default model's fallbacks on 404
+        (providers retire models while still listing them)."""
+        while True:
+            used = model or self.model
+            try:
+                return await self.client.chat.completions.create(model=used, **kwargs)
+            except openai.NotFoundError:
+                if used != self.model or not self._fallbacks:
+                    raise
+                self.model = self._fallbacks.pop(0)
 
     async def _call_tool(self, name: str, args: dict) -> str:
         assert self.session is not None
@@ -159,8 +186,7 @@ class OpenAICompatBackend(Backend):
         conv: list[dict] = [{"role": "system", "content": system}, *messages]
         out = Outcome()
         for _ in range(max_steps):
-            resp = await self.client.chat.completions.create(
-                model=self.model, messages=conv, tools=self.tools)
+            resp = await self._chat(messages=conv, tools=self.tools)
             if resp.usage:
                 out.input_tokens += resp.usage.prompt_tokens or 0
                 out.output_tokens += resp.usage.completion_tokens or 0
@@ -192,9 +218,11 @@ class OpenAICompatBackend(Backend):
         return out  # step cap reached without a final answer
 
     async def complete(self, prompt):
-        resp = await self.client.chat.completions.create(
-            model=self.resolved.judge_model, messages=[{"role": "user", "content": prompt}])
+        resp = await self._chat(model=self.judge_model, messages=[{"role": "user", "content": prompt}])
         return (resp.choices[0].message.content or "").strip()
+
+    async def list_models(self):
+        return sorted([m.id async for m in self.client.models.list()])
 
 
 def make_backend(resolved: Resolved) -> Backend:

@@ -10,7 +10,7 @@ Pick one explicitly with ANALYST_PROVIDER, or just set a key and let it be
 detected: a provider-specific variable (ANTHROPIC_API_KEY, OPENAI_API_KEY,
 GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY), or a generic ANALYST_API_KEY
 whose prefix gives the provider away (sk-ant- -> Anthropic, sk-or- -> OpenRouter,
-gsk_ -> Groq, AIza -> Gemini, sk- -> OpenAI).
+gsk_ -> Groq, AIza or AQ. -> Gemini, sk- -> OpenAI).
 """
 from __future__ import annotations
 
@@ -26,8 +26,9 @@ class ProviderSpec:
     key_envs: tuple[str, ...]         # variables that may hold this provider's key
     base_url: str | None
     default_model: str
-    judge_model: str
+    judge_model: str                  # "" means: use the same model as the agent
     needs_key: bool = True
+    fallback_models: tuple[str, ...] = ()   # tried in order if the *default* model 404s
 
 
 SPECS: dict[str, ProviderSpec] = {s.name: s for s in [
@@ -37,7 +38,8 @@ SPECS: dict[str, ProviderSpec] = {s.name: s for s in [
                  "gpt-4.1", "gpt-4.1-mini"),
     ProviderSpec("gemini", "openai", ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
                  "https://generativelanguage.googleapis.com/v1beta/openai/",
-                 "gemini-2.5-flash", "gemini-2.5-flash"),
+                 "gemini-3.5-flash-lite", "",
+                 fallback_models=("gemini-3.1-flash-lite", "gemini-flash-lite-latest")),
     ProviderSpec("groq", "openai", ("GROQ_API_KEY",), "https://api.groq.com/openai/v1",
                  "llama-3.3-70b-versatile", "llama-3.3-70b-versatile"),
     ProviderSpec("openrouter", "openai", ("OPENROUTER_API_KEY",), "https://openrouter.ai/api/v1",
@@ -53,7 +55,7 @@ DETECTION_ORDER = ("anthropic", "openai", "gemini", "groq", "openrouter")
 
 # longest prefix first
 _PREFIXES = (("sk-ant-", "anthropic"), ("sk-or-", "openrouter"),
-             ("gsk_", "groq"), ("AIza", "gemini"), ("sk-", "openai"))
+             ("gsk_", "groq"), ("AIza", "gemini"), ("AQ.", "gemini"), ("sk-", "openai"))
 
 
 class ProviderError(ValueError):
@@ -66,7 +68,8 @@ class Resolved:
     api_key: str | None
     base_url: str | None
     model: str
-    judge_model: str
+    judge_model: str                  # "" means: same as `model`
+    model_explicit: bool = False      # True when the user chose the model (no silent fallback)
 
     @property
     def name(self) -> str:
@@ -84,6 +87,7 @@ def resolve(provider: str | None = None, model: str | None = None,
             env: Mapping[str, str] | None = None) -> Resolved:
     """Work out provider, credentials, endpoint and models from `env`."""
     env = os.environ if env is None else env
+    model_arg = model
     generic_key = env.get("ANALYST_API_KEY") or None
 
     name = (provider or env.get("ANALYST_PROVIDER") or "").strip().lower() or None
@@ -118,8 +122,9 @@ def resolve(provider: str | None = None, model: str | None = None,
         raise ProviderError(missing_credentials_message())
     if spec.protocol == "openai" and not api_key:
         api_key = "not-needed"  # local servers ignore it, but the SDK wants a value
-    judge = env.get("ANALYST_JUDGE_MODEL") or spec.judge_model or model
-    return Resolved(spec, api_key, base_url, model, judge)
+    explicit = bool(model_arg or env.get("ANALYST_MODEL"))
+    judge = env.get("ANALYST_JUDGE_MODEL") or spec.judge_model
+    return Resolved(spec, api_key, base_url, model, judge, explicit)
 
 
 def missing_credentials_message() -> str:

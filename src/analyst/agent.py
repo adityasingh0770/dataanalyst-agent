@@ -114,7 +114,7 @@ class AnalystAgent:
 
     @property
     def model(self) -> str:
-        return self.resolved.model
+        return self.backend.model  # may differ from the requested default after a fallback
 
     @property
     def provider(self) -> str:
@@ -140,6 +140,9 @@ class AnalystAgent:
 
     async def __aexit__(self, *exc) -> None:
         await self._stack.aclose()
+
+    async def list_models(self) -> list[str]:
+        return await self.backend.list_models()
 
     async def complete(self, prompt: str) -> str:
         """One plain completion on the judge model (used by the eval)."""

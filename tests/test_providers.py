@@ -9,6 +9,7 @@ from analyst.providers import ProviderError, provider_from_key, resolve
     ("sk-or-v1-abc", "openrouter"),
     ("gsk_abc", "groq"),
     ("AIzaSyAbc", "gemini"),
+    ("AQ.Ab8abc", "gemini"),
     ("sk-proj-abc", "openai"),
     ("sk-abc", "openai"),
     ("something-else", None),
@@ -39,12 +40,13 @@ def test_detects_provider(env, provider):
 
 def test_resolved_details():
     r = resolve(env={"GEMINI_API_KEY": "abc"})
-    assert (r.api_key, r.model) == ("abc", "gemini-2.5-flash")
+    assert (r.api_key, r.model) == ("abc", "gemini-3.5-flash-lite")
+    assert r.judge_model == "" and not r.model_explicit
     assert r.base_url.endswith("/v1beta/openai/")
     r = resolve(env={"ANTHROPIC_API_KEY": "abc"}, model="claude-sonnet-5-5")
     assert r.model == "claude-sonnet-5-5" and r.judge_model == "claude-haiku-5-5"
     r = resolve(env={"OPENAI_API_KEY": "abc", "ANALYST_MODEL": "gpt-x", "ANALYST_JUDGE_MODEL": "gpt-y"})
-    assert (r.model, r.judge_model) == ("gpt-x", "gpt-y")
+    assert (r.model, r.judge_model, r.model_explicit) == ("gpt-x", "gpt-y", True)
 
 
 def test_local_and_custom_endpoints_need_no_key():
@@ -100,3 +102,20 @@ def test_simplify_schema_drops_dialect_keys_strict_servers_reject():
     out = simplify_schema({"$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
                            "additionalProperties": False, "properties": {"a": {"type": "string"}}})
     assert out == {"type": "object", "properties": {"a": {"type": "string"}}}
+
+
+def test_console_survives_characters_the_codepage_cannot_encode(monkeypatch):
+    import io
+    import sys
+
+    from analyst.console import make_console_safe
+
+    raw = io.BytesIO()
+    fake = io.TextIOWrapper(raw, encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", fake)
+    with pytest.raises(UnicodeEncodeError):
+        print("revenue ₹ 100", file=fake, flush=True)   # the original crash
+    fake = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", fake)
+    make_console_safe()
+    print("revenue ₹ 100", flush=True)  # now replaced, not raised

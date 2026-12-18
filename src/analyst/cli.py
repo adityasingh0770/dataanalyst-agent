@@ -15,6 +15,7 @@ import openai
 from dotenv import load_dotenv
 
 from .agent import Answer, AnalystAgent, Step
+from .console import make_console_safe
 from .providers import ProviderError, missing_credentials_message
 
 
@@ -31,8 +32,13 @@ def _show_answer(a: Answer) -> None:
           f"{a.seconds:.1f}s{cost}]\n")
 
 
-async def _run(question: str | None, provider: str | None, model: str | None) -> None:
+async def _run(question: str | None, provider: str | None, model: str | None,
+               list_models: bool = False) -> None:
     async with AnalystAgent(provider=provider, model=model, on_step=_show_step) as agent:
+        if list_models:
+            print(f"Models reported by {agent.provider} (a listed model can still be retired):")
+            print("\n".join(await agent.list_models()))
+            return
         if question:
             _show_answer(await agent.ask(question))
             return
@@ -56,14 +62,16 @@ async def _run(question: str | None, provider: str | None, model: str | None) ->
 
 def main() -> None:
     load_dotenv()
+    make_console_safe()
     ap = argparse.ArgumentParser(description="Ask questions about the shop database.")
     ap.add_argument("question", nargs="?", help="omit for an interactive session")
     ap.add_argument("--provider", help="anthropic, openai, gemini, groq, openrouter, ollama, custom "
                                        "(default: detected from your API key)")
     ap.add_argument("--model", help="model name (default: the provider's default, or ANALYST_MODEL)")
+    ap.add_argument("--list-models", action="store_true", help="print the models your key can see and exit")
     args = ap.parse_args()
     try:
-        asyncio.run(_run(args.question, args.provider, args.model))
+        asyncio.run(_run(args.question, args.provider, args.model, args.list_models))
     except ProviderError as e:
         sys.exit(str(e))
     except (anthropic.AuthenticationError, openai.AuthenticationError):

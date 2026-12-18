@@ -17,6 +17,7 @@ from . import tools
 
 mcp = MCPServer(
     "data-analyst",
+    log_level="WARNING",  # a rejected or failing query is routine: the model reads it and retries
     instructions=(
         "Read-only analytics over an e-commerce DuckDB database. Call list_tables "
         "first, describe_table for details, run_sql to query (SELECT only), and "

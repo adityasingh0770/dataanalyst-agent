@@ -49,3 +49,45 @@ def test_strict_match_rejects_a_full_ranking_for_a_top_one_question():
 
 def test_percent_vs_fraction_is_a_miss():
     assert not results_match(_r(["p"], [(12.5,)]), _r(["p"], [(0.125,)]))
+
+
+async def test_eval_retries_transient_provider_errors_but_not_bugs():
+    from types import SimpleNamespace
+
+    import openai
+
+    from analyst.evals.run import ask_with_retry
+
+    class Flaky:
+        calls = 0
+
+        async def ask(self, q):
+            Flaky.calls += 1
+            if Flaky.calls == 1:
+                raise openai.APIConnectionError(request=SimpleNamespace(headers={}))
+            return "answer"
+
+    assert await ask_with_retry(Flaky(), "q", cooldown=0) == "answer"
+    assert Flaky.calls == 2
+
+    class Broken:
+        async def ask(self, q):
+            raise ValueError("a real bug must surface")
+
+    with pytest.raises(ValueError):
+        await ask_with_retry(Broken(), "q", cooldown=0)
+
+
+def test_summary_separates_provider_errors_from_wrong_answers():
+    from analyst.evals.run import summarize
+
+    class A:
+        provider, model = "p", "m"
+        class backend:
+            judge_model = "j"
+
+    rows = [dict(tier=1, correct=True, error=False, steps=1, seconds=1.0, cost_usd=None, data_found=True, last_call_match=True),
+            dict(tier=1, correct=False, error=True, steps=0, seconds=0.0, cost_usd=None, data_found=False, last_call_match=False),
+            dict(tier=1, correct=False, error=False, steps=1, seconds=1.0, cost_usd=None, data_found=False, last_call_match=False)]
+    s = summarize(rows, A())
+    assert (s["accuracy"], s["errors"], s["accuracy_excluding_errors"]) == (0.333, 1, 0.5)
