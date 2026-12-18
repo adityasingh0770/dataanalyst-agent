@@ -43,10 +43,10 @@ Set one key in `.env` (or your shell) and the provider is detected. No flags nee
 |---|---|---|
 | `ANTHROPIC_API_KEY` (or `ant auth login`) | Claude | `claude-opus-5-5` |
 | `OPENAI_API_KEY` | OpenAI | `gpt-4.1` |
-| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Google Gemini | `gemini-2.5-flash` |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Google Gemini | `gemini-3.5-flash-lite` |
 | `GROQ_API_KEY` | Groq | `llama-3.3-70b-versatile` |
 | `OPENROUTER_API_KEY` | OpenRouter | `openai/gpt-4.1` |
-| `ANALYST_API_KEY` | any of the above, recognised by prefix (`sk-ant-`, `sk-or-`, `gsk_`, `AIza`, `sk-`) | |
+| `ANALYST_API_KEY` | any of the above, recognised by prefix (`sk-ant-`, `sk-or-`, `gsk_`, `AIza`, `AQ.`, `sk-`) | |
 | none, `ANALYST_PROVIDER=ollama` | local Ollama | `llama3.1` |
 | `ANALYST_BASE_URL` + `ANALYST_MODEL` | any OpenAI-compatible server (vLLM, LM Studio, Together, ...) | |
 
@@ -61,7 +61,10 @@ is for: run it on two providers and compare.
 **Gemini:** get a key from Google AI Studio and set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`). The agent talks to
 Gemini's OpenAI-compatible endpoint. It sends tools without empty or unsupported schema keys and echoes Gemini's
 "thought signatures" back on tool calls, as Gemini 3 models require. Free-tier rate limits are small, so the client
-retries with backoff (up to 6 times); a full 24-question eval may need a paid tier or `--limit`.
+retries with backoff (up to 4 times) and each request times out after `ANALYST_TIMEOUT_S` (default 90 s).
+Providers retire models while still listing them (`gemini-2.5-*` returned 404 for a new key), so the default model
+falls back to the next one in a short list on a 404; a model you chose with `--model` is never swapped.
+`analyst --list-models` shows what your key can see. Some listed models (`gemini-3.5-flash`) were far too slow to use.
 
 The MCP server subprocess is started without any API keys in its environment.
 
@@ -103,11 +106,25 @@ python -m analyst.evals.run --provider openai --model gpt-4.1   # compare models
 ```
 
 Results (accuracy by tier, average steps, latency, cost per question) are written to `evals/results/`.
-Record your numbers here once you have them:
+Rate limits and timeouts are retried and reported as `errors`, never silently scored as wrong answers.
+`--rejudge results.json --judge-model <model>` re-grades saved answers without re-running the agent.
 
-| Run | Provider / model | Accuracy | data_found | T1 | T2 | T3 | Avg steps | Avg cost |
+| Run | Provider / model | Accuracy | data_found | T1 | T2 | T3 | Avg steps | Avg time |
 |---|---|---|---|---|---|---|---|---|
-| baseline | | | | | | | | |
+| 1 | Gemini `gemini-3.5-flash-lite` | 23/24 = 95.8% (the miss was a 429 rate limit) | 66.7% | 8/8 | 11/12 | 4/4 | 4.1 | 18 s |
+| 2 | Gemini `gemini-3.5-flash-lite` | 23/24 = 95.8% (the miss was a judge error) | 70.8% | 8/8 | 11/12 | 4/4 | 4.1 | 22 s |
+
+Read these numbers with their limits in mind:
+
+- The judge is the same small model as the agent, so it is the weak link. In run 2 it accepted a Home & Garden
+  rating of 3.52 against a gold 3.53, because the agent averaged over order items rather than orders. Treat the
+  accuracy as an upper bound; `data_found` (exact result-set match) is the strict view.
+- Run 2's only miss was the judge's mistake, not the agent's: it wrote Electronics revenue as "33.73 crore"
+  (337.3 million, which is correct) and the judge misread crore as million. Small judges are unreliable on Indian
+  number units, so the system prompt now asks for plain numbers with separators and no lakh/crore shorthand.
+  Runs 1 and 2 were made before that prompt change.
+- Only Gemini was run live. The Claude and OpenAI paths are covered by scripted offline tests (a fake Messages API and a fake
+  Chat Completions server), not by a live run.
 
 ## Use the MCP server from Claude Desktop / Claude Code
 
@@ -138,6 +155,7 @@ Claude Desktop (`claude_desktop_config.json`):
 | `ANALYST_MODEL` | provider default | model for the agent |
 | `ANALYST_JUDGE_MODEL` | cheaper model of the provider | model that grades eval answers |
 | `ANALYST_MAX_STEPS` | `15` | max model turns per question |
+| `ANALYST_TIMEOUT_S` | `90` | per-request timeout for OpenAI-compatible providers |
 | `ANALYST_FALLBACKS` | `1` | Claude only: `0` disables the server-side refusal fallback beta |
 | `ANALYST_DB` | `data/shop.duckdb` | point the server at another DuckDB file |
 

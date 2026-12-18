@@ -64,6 +64,9 @@ number of non-canceled orders.
 Answer format
 - Lead with the direct answer and the key numbers, in plain language.
 - Then one or two sentences on method or caveats. Mention a chart's file path if you made one.
+- Write amounts as plain numbers with thousands separators and the currency name \
+(for example "INR 337,311,677.70"). Do not use lakh, crore or "M"/"Cr" shorthand; \
+you may add a rounded figure in brackets after the exact one.
 - Keep it short; do not paste raw tables unless asked.
 """
 

@@ -24,6 +24,7 @@ import asyncio
 import json
 import re
 import time
+from pathlib import Path
 
 import anthropic
 import openai
@@ -56,6 +57,10 @@ at the precision the analyst states: if it gives two decimals they must equal th
 truth rounded to two decimals, while a coarser summary such as "about 2.0 million" or \
 "~5.05 Cr" is fine when it rounds correctly. Reject any other numeric difference, the \
 wrong entity, a missing part of the question, or a refusal to answer.
+
+Work through it carefully before you decide. Convert units yourself (1 lakh = 100,000; \
+1 crore = 10,000,000; 1 million = 1,000,000) and compare every number one by one \
+against the ground truth; do not trust a sentence that says the numbers match.
 
 Reply with CORRECT or INCORRECT on the first line, then one short sentence of reasoning."""
 
@@ -92,11 +97,19 @@ def run_data_checks(question: dict, sql_calls: list[str]) -> dict:
     }
 
 
-async def judge(agent: AnalystAgent, question: str, gold_table: str, answer: str) -> tuple[bool, str]:
-    try:
-        text = await agent.complete(JUDGE_PROMPT.format(question=question, gold=gold_table, answer=answer))
-    except Exception as e:  # a judge outage must not abort the whole run
-        return False, f"judge error: {type(e).__name__}"
+async def judge(agent: AnalystAgent, question: str, gold_table: str, answer: str,
+                attempts: int = 3, cooldown: float = 45.0) -> tuple[bool, str]:
+    """Grade one answer. Rate limits and timeouts are retried; if the judge is still unavailable the
+    exception propagates, so the row is reported as an error instead of being silently scored wrong."""
+    for i in range(attempts):
+        try:
+            text = await agent.complete(JUDGE_PROMPT.format(question=question, gold=gold_table, answer=answer))
+            break
+        except TRANSIENT as e:
+            if i == attempts - 1:
+                raise
+            print(f"   judge {type(e).__name__}; waiting {cooldown * (i + 1):.0f}s then retrying", flush=True)
+            await asyncio.sleep(cooldown * (i + 1))
     first = text.split("\n", 1)[0].strip().upper()
     return first.startswith("CORRECT"), text.replace("\n", " ")[:300]
 
@@ -155,6 +168,45 @@ def summarize(rows: list[dict], agent: AnalystAgent) -> dict:
     }
 
 
+async def rejudge(path: str, provider: str | None, judge_model: str | None) -> None:
+    """Re-grade the saved answers of an earlier run with (possibly) a different judge.
+    No agent calls are made, so it is quick and cheap; use it to calibrate the judge."""
+    from types import SimpleNamespace
+
+    from ..backends import make_backend
+    from ..providers import resolve
+
+    saved = json.loads(Path(path).read_text(encoding="utf-8"))
+    resolved = resolve(provider or saved["summary"]["provider"], saved["summary"]["model"])
+    if judge_model:
+        resolved = type(resolved)(resolved.spec, resolved.api_key, resolved.base_url, resolved.model,
+                                  judge_model, True)
+    backend = make_backend(resolved)
+    questions = {q["id"]: q for q in QUESTIONS}
+    changed = unavailable = 0
+    for row in saved["rows"]:
+        if row.get("error") or not row.get("answer"):
+            continue
+        q = questions[row["id"]]
+        gold_table = to_markdown(run_query(q["gold"], max_rows=20))
+        try:
+            correct, reason = await judge(backend, q["question"], gold_table, row["answer"])
+        except Exception as e:  # keep the earlier verdict rather than overwrite it with an outage
+            unavailable += 1
+            print(f"KEEP {row['id']}  judge unavailable ({type(e).__name__}); previous verdict kept", flush=True)
+            continue
+        flag = "" if correct == row["correct"] else "   <-- changed"
+        changed += bool(flag)
+        print(f"{'PASS' if correct else 'FAIL'} {row['id']}{flag}  {reason[:110]}", flush=True)
+        row["correct"], row["reason"] = correct, reason
+    shim = SimpleNamespace(provider=resolved.name, model=resolved.model, backend=backend)
+    summary = summarize(saved["rows"], shim)
+    print(f"\n{changed} verdicts changed, {unavailable} kept because the judge was unavailable.\n" + json.dumps(summary, indent=2))
+    out = Path(path).with_name(Path(path).stem + f"-rejudged-{re.sub(r'[^A-Za-z0-9._-]+', '_', backend.judge_model)}.json")
+    out.write_text(json.dumps({"summary": summary, "rows": saved["rows"]}, indent=2, default=str), encoding="utf-8")
+    print(f"Details: {out}")
+
+
 def main() -> None:
     load_dotenv()
     make_console_safe()
@@ -166,7 +218,16 @@ def main() -> None:
                                        "(default: detected from your API key)")
     ap.add_argument("--model", help="model name (default: the provider's default, or ANALYST_MODEL)")
     ap.add_argument("--no-judge", action="store_true", help="skip the judge; use strict last-call match")
+    ap.add_argument("--rejudge", metavar="RESULTS.json",
+                    help="re-grade a saved run with --judge-model, without calling the agent again")
+    ap.add_argument("--judge-model", help="judge model for --rejudge (default: ANALYST_JUDGE_MODEL or the run's model)")
     args = ap.parse_args()
+    if args.rejudge:
+        try:
+            asyncio.run(rejudge(args.rejudge, args.provider, args.judge_model))
+        except ProviderError as e:
+            raise SystemExit(str(e))
+        return
 
     selected = [q for q in QUESTIONS
                 if (args.tier is None or q["tier"] == args.tier)

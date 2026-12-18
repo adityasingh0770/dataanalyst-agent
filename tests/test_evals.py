@@ -91,3 +91,28 @@ def test_summary_separates_provider_errors_from_wrong_answers():
             dict(tier=1, correct=False, error=False, steps=1, seconds=1.0, cost_usd=None, data_found=False, last_call_match=False)]
     s = summarize(rows, A())
     assert (s["accuracy"], s["errors"], s["accuracy_excluding_errors"]) == (0.333, 1, 0.5)
+
+
+async def test_judge_outage_is_an_error_not_a_wrong_answer():
+    from types import SimpleNamespace
+
+    import openai
+
+    from analyst.evals.run import judge
+
+    class Down:
+        calls = 0
+
+        async def complete(self, prompt):
+            Down.calls += 1
+            raise openai.APIConnectionError(request=SimpleNamespace(headers={}))
+
+    with pytest.raises(openai.APIConnectionError):
+        await judge(Down(), "q", "gold", "answer", attempts=2, cooldown=0)
+    assert Down.calls == 2   # retried, then surfaced
+
+    class Up:
+        async def complete(self, prompt):
+            return "CORRECT\nmatches"
+
+    assert await judge(Up(), "q", "gold", "answer") == (True, "CORRECT matches")
