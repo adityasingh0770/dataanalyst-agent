@@ -2,6 +2,7 @@
 
     analyst                      interactive session (remembers earlier questions)
     analyst "your question"      one-shot
+    analyst --provider openai --model gpt-4.1 "your question"
 """
 from __future__ import annotations
 
@@ -10,10 +11,11 @@ import asyncio
 import sys
 
 import anthropic
+import openai
 from dotenv import load_dotenv
 
-from . import agent as agent_mod
 from .agent import Answer, AnalystAgent, Step
+from .providers import ProviderError, missing_credentials_message
 
 
 def _show_step(step: Step) -> None:
@@ -29,12 +31,13 @@ def _show_answer(a: Answer) -> None:
           f"{a.seconds:.1f}s{cost}]\n")
 
 
-async def _run(question: str | None, model: str) -> None:
-    async with AnalystAgent(model=model, on_step=_show_step) as agent:
+async def _run(question: str | None, provider: str | None, model: str | None) -> None:
+    async with AnalystAgent(provider=provider, model=model, on_step=_show_step) as agent:
         if question:
             _show_answer(await agent.ask(question))
             return
-        print(f"Data analyst agent ({model}). Tools: {', '.join(agent.tool_names)}")
+        print(f"Data analyst agent: {agent.provider} / {agent.model}. "
+              f"Tools: {', '.join(agent.tool_names)}")
         print("Ask a question, 'new' to forget context, 'quit' to exit.\n")
         while True:
             try:
@@ -55,18 +58,23 @@ def main() -> None:
     load_dotenv()
     ap = argparse.ArgumentParser(description="Ask questions about the shop database.")
     ap.add_argument("question", nargs="?", help="omit for an interactive session")
-    ap.add_argument("--model", default=agent_mod.MODEL)
+    ap.add_argument("--provider", help="anthropic, openai, gemini, groq, openrouter, ollama, custom "
+                                       "(default: detected from your API key)")
+    ap.add_argument("--model", help="model name (default: the provider's default, or ANALYST_MODEL)")
     args = ap.parse_args()
-    no_creds = ("No valid credentials. Run `ant auth login`, or set ANTHROPIC_API_KEY "
-                "(see .env.example).")
     try:
-        asyncio.run(_run(args.question, args.model))
-    except anthropic.AuthenticationError:
-        sys.exit(no_creds)
-    except TypeError as e:  # the SDK raises this when no credential can be found at all
+        asyncio.run(_run(args.question, args.provider, args.model))
+    except ProviderError as e:
+        sys.exit(str(e))
+    except (anthropic.AuthenticationError, openai.AuthenticationError):
+        sys.exit("The provider rejected the API key.\n" + missing_credentials_message())
+    except TypeError as e:  # the Anthropic SDK raises this when it finds no credential at all
         if "authentication method" in str(e):
-            sys.exit(no_creds)
+            sys.exit(missing_credentials_message())
         raise
+    except (anthropic.NotFoundError, openai.NotFoundError) as e:
+        sys.exit(f"The provider does not know that model or endpoint ({e}). "
+                 "Set ANALYST_MODEL (or pass --model) to a model your key can use.")
 
 
 if __name__ == "__main__":

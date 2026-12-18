@@ -2,7 +2,7 @@
 
     python -m analyst.evals.run --limit 3        # try this first
     python -m analyst.evals.run                  # all questions
-    python -m analyst.evals.run --tier 3 --model claude-sonnet-5-5
+    python -m analyst.evals.run --tier 3 --provider openai --model gpt-4.1
     python -m analyst.evals.run --no-judge       # strict SQL-result match only (no judge calls)
 
 This calls the Claude API for every question and costs real money; read the
@@ -22,20 +22,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
+import re
 import time
 
-import anthropic
 from dotenv import load_dotenv
 
 from .. import agent as agent_mod
 from ..agent import AnalystAgent
 from ..config import ROOT
+from ..providers import ProviderError
 from ..tools import QueryResult, ToolError, run_query, to_markdown
 from .questions import QUESTIONS
 from .scoring import results_match
-
-JUDGE_MODEL = os.environ.get("ANALYST_JUDGE_MODEL", "claude-haiku-5-5")
 
 JUDGE_PROMPT = """\
 You are grading a data analyst's answer against ground truth.
@@ -73,31 +71,26 @@ def run_data_checks(question: dict, sql_calls: list[str]) -> dict:
     }
 
 
-async def judge(client: anthropic.AsyncAnthropic, question: str, gold_table: str, answer: str) -> tuple[bool, str]:
+async def judge(agent: AnalystAgent, question: str, gold_table: str, answer: str) -> tuple[bool, str]:
     try:
-        msg = await client.messages.create(
-            model=JUDGE_MODEL,
-            max_tokens=1000,
-            messages=[{"role": "user", "content": JUDGE_PROMPT.format(
-                question=question, gold=gold_table, answer=answer)}],
-        )
-    except anthropic.APIError as e:
+        text = await agent.complete(JUDGE_PROMPT.format(question=question, gold=gold_table, answer=answer))
+    except Exception as e:  # a judge outage must not abort the whole run
         return False, f"judge error: {type(e).__name__}"
-    text = "".join(b.text for b in msg.content if b.type == "text").strip()
     first = text.split("\n", 1)[0].strip().upper()
     return first.startswith("CORRECT"), text.replace("\n", " ")[:300]
 
 
-async def run(selected: list[dict], model: str, use_judge: bool) -> list[dict]:
+async def run(selected: list[dict], provider: str | None, model: str | None,
+              use_judge: bool) -> tuple[list[dict], AnalystAgent]:
     rows = []
-    async with AnalystAgent(model=model, max_steps=agent_mod.MAX_STEPS) as agent:
+    async with AnalystAgent(provider=provider, model=model, max_steps=agent_mod.MAX_STEPS) as agent:
         for q in selected:
             agent.reset()  # every question starts from a clean context
             try:
                 ans = await agent.ask(q["question"])
                 checks = run_data_checks(q, ans.sql_calls)
                 if use_judge:
-                    correct, reason = await judge(agent.client, q["question"], checks["gold_table"], ans.text)
+                    correct, reason = await judge(agent, q["question"], checks["gold_table"], ans.text)
                 else:
                     correct, reason = checks["last_call_match"], "strict last-call match"
                 row = dict(id=q["id"], tier=q["tier"], question=q["question"], answer=ans.text,
@@ -114,10 +107,10 @@ async def run(selected: list[dict], model: str, use_judge: bool) -> list[dict]:
             print(f"{'PASS' if row['correct'] else 'FAIL'} {row['id']} (tier {row['tier']}) "
                   f"steps={row['steps']} {row['seconds']}s {cost} data_found={row['data_found']}  "
                   f"{row['reason'][:90]}", flush=True)
-    return rows
+    return rows, agent
 
 
-def summarize(rows: list[dict], model: str) -> dict:
+def summarize(rows: list[dict], agent: AnalystAgent) -> dict:
     n = len(rows) or 1
     costs = [r["cost_usd"] for r in rows if r.get("cost_usd") is not None]
     by_tier = {}
@@ -125,7 +118,7 @@ def summarize(rows: list[dict], model: str) -> dict:
         tr = [r for r in rows if r["tier"] == t]
         by_tier[t] = f"{sum(r['correct'] for r in tr)}/{len(tr)}"
     return {
-        "model": model, "questions": len(rows),
+        "provider": agent.provider, "model": agent.model, "questions": len(rows),
         "accuracy": round(sum(r["correct"] for r in rows) / n, 3),
         "data_found_rate": round(sum(r["data_found"] for r in rows) / n, 3),
         "last_call_match_rate": round(sum(r["last_call_match"] for r in rows) / n, 3),
@@ -133,7 +126,7 @@ def summarize(rows: list[dict], model: str) -> dict:
         "avg_steps": round(sum(r["steps"] for r in rows) / n, 1),
         "avg_seconds": round(sum(r["seconds"] for r in rows) / n, 1),
         "avg_agent_cost_usd": round(sum(costs) / len(costs), 4) if costs else None,
-        "judge_model": JUDGE_MODEL,
+        "judge_model": agent.resolved.judge_model,
     }
 
 
@@ -143,7 +136,9 @@ def main() -> None:
     ap.add_argument("--tier", type=int, choices=[1, 2, 3])
     ap.add_argument("--ids", nargs="*")
     ap.add_argument("--limit", type=int)
-    ap.add_argument("--model", default=agent_mod.MODEL)
+    ap.add_argument("--provider", help="anthropic, openai, gemini, groq, openrouter, ollama, custom "
+                                       "(default: detected from your API key)")
+    ap.add_argument("--model", help="model name (default: the provider's default, or ANALYST_MODEL)")
     ap.add_argument("--no-judge", action="store_true", help="skip the judge; use strict last-call match")
     args = ap.parse_args()
 
@@ -153,11 +148,15 @@ def main() -> None:
     if args.limit:
         selected = selected[: args.limit]
 
-    rows = asyncio.run(run(selected, args.model, use_judge=not args.no_judge))
-    summary = summarize(rows, args.model)
+    try:
+        rows, agent = asyncio.run(run(selected, args.provider, args.model, use_judge=not args.no_judge))
+    except ProviderError as e:
+        raise SystemExit(str(e))
+    summary = summarize(rows, agent)
     out_dir = ROOT / "evals" / "results"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{args.model}.json"
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", agent.model)
+    out = out_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{agent.provider}-{safe_model}.json"
     out.write_text(json.dumps({"summary": summary, "rows": rows}, indent=2, default=str), encoding="utf-8")
     print("\n" + json.dumps(summary, indent=2))
     print(f"Details: {out}")

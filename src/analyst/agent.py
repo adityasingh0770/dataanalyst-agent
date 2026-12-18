@@ -1,9 +1,9 @@
-"""The analyst agent: Claude + the MCP server's tools.
+"""The analyst agent: a model + the MCP server's tools.
 
 The agent is an MCP *client*. It spawns the analyst MCP server as a subprocess
-(stdio), turns the server's tools into Claude tools with the SDK's MCP helper,
-and lets the SDK's tool runner drive the loop (call Claude -> run the tools it
-asks for through MCP -> feed results back -> repeat until it answers).
+(stdio) and hands the server's tools to a model backend (backends.py), which runs
+the loop: call the model -> run the tools it asks for through MCP -> feed results
+back -> repeat until it answers. Which model/provider is decided by providers.py.
 
 Use it as an async context manager, inside a single task:
 
@@ -19,19 +19,16 @@ from collections.abc import Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 
-from anthropic import AsyncAnthropic
-from anthropic.lib.tools.mcp import async_mcp_tool
 from mcp import ClientSession
-from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.stdio import StdioServerParameters, get_default_environment, stdio_client
 
-MODEL = os.environ.get("ANALYST_MODEL", "claude-opus-5-5")
+from .backends import Backend, Step, make_backend
+from .providers import Resolved, resolve
+
 MAX_STEPS = int(os.environ.get("ANALYST_MAX_STEPS", "15"))
-# Server-side refusal fallback (beta). Set ANALYST_FALLBACKS=0 to turn it off.
-USE_FALLBACKS = os.environ.get("ANALYST_FALLBACKS", "1") != "0"
-FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5",
-                   "claude-fable-5-2", "claude-fable-5-1"}
 
-# $ per million tokens (input, output), used only for the cost estimate.
+# $ per million tokens (input, output). Used only for the cost estimate; models not
+# listed here report cost as n/a.
 PRICES_PER_MTOK = {
     "claude-opus-5-5": (4.00, 20.00),
     "claude-sonnet-5-5": (2.00, 10.00),
@@ -72,12 +69,6 @@ Answer format
 
 
 @dataclass
-class Step:
-    tool: str
-    input: dict
-
-
-@dataclass
 class Answer:
     question: str
     text: str
@@ -86,7 +77,7 @@ class Answer:
     output_tokens: int = 0
     seconds: float = 0.0
     stop_reason: str | None = None
-    model: str = MODEL
+    model: str = ""
 
     @property
     def sql_calls(self) -> list[str]:
@@ -100,81 +91,71 @@ class Answer:
         return (self.input_tokens * price[0] + self.output_tokens * price[1]) / 1_000_000
 
 
+def _server_env() -> dict[str, str]:
+    """Environment for the MCP server subprocess: a safe base plus our own settings,
+    and never an API key. The tool server has no business holding credentials."""
+    env = get_default_environment()
+    for k, v in os.environ.items():
+        if k.startswith("ANALYST_") and "KEY" not in k:
+            env[k] = v
+    return env
+
+
 class AnalystAgent:
-    def __init__(self, model: str = MODEL, max_steps: int = MAX_STEPS,
-                 on_step: Callable[[Step], None] | None = None):
-        self.model = model
+    def __init__(self, provider: str | None = None, model: str | None = None,
+                 max_steps: int = MAX_STEPS, on_step: Callable[[Step], None] | None = None):
+        self.resolved: Resolved = resolve(provider, model)
+        self.backend: Backend = make_backend(self.resolved)
         self.max_steps = max_steps
         self.on_step = on_step
         self.history: list[dict] = []   # prior turns as plain text only
         self._stack = AsyncExitStack()
-        self._tools: list = []
-        self._client: AsyncAnthropic | None = None
+        self._tool_names: list[str] = []
+
+    @property
+    def model(self) -> str:
+        return self.resolved.model
+
+    @property
+    def provider(self) -> str:
+        return self.resolved.name
+
+    @property
+    def tool_names(self) -> list[str]:
+        return self._tool_names
 
     def reset(self) -> None:
         self.history.clear()
 
     async def __aenter__(self) -> "AnalystAgent":
-        self._client = AsyncAnthropic()  # credentials: `ant auth login` or ANTHROPIC_API_KEY
         params = StdioServerParameters(
-            command=sys.executable, args=["-m", "analyst.mcp_server"], env=dict(os.environ))
+            command=sys.executable, args=["-m", "analyst.mcp_server"], env=_server_env())
         read, write = await self._stack.enter_async_context(stdio_client(params))
         session = await self._stack.enter_async_context(ClientSession(read, write))
         await session.initialize()
         listed = await session.list_tools()
-        self._tools = [async_mcp_tool(t, session) for t in listed.tools]
+        self._tool_names = [t.name for t in listed.tools]
+        await self.backend.setup(session, listed.tools)
         return self
 
     async def __aexit__(self, *exc) -> None:
         await self._stack.aclose()
 
-    @property
-    def client(self) -> AsyncAnthropic:
-        assert self._client is not None, "use `async with AnalystAgent()`"
-        return self._client
-
-    @property
-    def tool_names(self) -> list[str]:
-        return [t.name for t in self._tools]
+    async def complete(self, prompt: str) -> str:
+        """One plain completion on the judge model (used by the eval)."""
+        return await self.backend.complete(prompt)
 
     async def ask(self, question: str) -> Answer:
-        assert self._client is not None, "use `async with AnalystAgent()`"
         messages = [*self.history, {"role": "user", "content": question}]
-        extra = {}
-        if USE_FALLBACKS and self.model in FALLBACK_MODELS:
-            extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-
-        answer = Answer(question=question, text="", model=self.model)
         started = time.perf_counter()
-        runner = self._client.beta.messages.tool_runner(
-            model=self.model,
-            max_tokens=16000,
-            system=SYSTEM_PROMPT,
-            tools=self._tools,
-            messages=messages,
-            max_iterations=self.max_steps,
-            **extra,
-        )
-        final = None
-        async for message in runner:
-            final = message
-            answer.input_tokens += message.usage.input_tokens or 0
-            answer.output_tokens += message.usage.output_tokens or 0
-            for block in message.content:
-                if block.type == "tool_use":
-                    step = Step(block.name, dict(block.input))
-                    answer.steps.append(step)
-                    if self.on_step:
-                        self.on_step(step)
-        answer.seconds = time.perf_counter() - started
-
-        if final is not None:
-            answer.stop_reason = final.stop_reason
-            answer.text = "".join(b.text for b in final.content if b.type == "text").strip()
+        out = await self.backend.run(SYSTEM_PROMPT, messages, self.max_steps, self.on_step)
+        answer = Answer(question=question, text=out.text, steps=out.steps,
+                        input_tokens=out.input_tokens, output_tokens=out.output_tokens,
+                        seconds=time.perf_counter() - started, stop_reason=out.stop_reason,
+                        model=self.model)
         if not answer.text:
             answer.text = (f"(No final answer: stopped after {len(answer.steps)} tool calls, "
                            f"stop_reason={answer.stop_reason}.)")
-
         self.history += [{"role": "user", "content": question},
                          {"role": "assistant", "content": answer.text}]
         return answer

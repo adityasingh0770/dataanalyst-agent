@@ -1,17 +1,18 @@
-# Data Analyst Agent (Claude + MCP)
+# Data Analyst Agent (MCP, any model)
 
-Ask questions about a database in plain English. A Claude agent explores the schema, writes SQL,
+Ask questions about a database in plain English. An LLM agent explores the schema, writes SQL,
 runs it read-only, fixes its own errors, draws charts, and explains the result.
 
 The data tools live in an **MCP server**. The agent is an **MCP client**, and the same server also
-works from Claude Desktop and Claude Code.
+works from Claude Desktop and Claude Code. The agent works with **Claude, OpenAI, Gemini, Groq,
+OpenRouter, local Ollama models, or any OpenAI-compatible server**; the key you set picks the provider.
 
 ```
                     stdio (MCP)
  ┌───────────────┐ ◄──────────────► ┌───────────────────────────────┐
  │ analyst agent │                  │ analyst MCP server            │
- │ (Claude API + │                  │  list_tables  describe_table  │
- │  tool runner) │                  │  run_sql      make_chart      │──► DuckDB (read-only)
+ │ (any LLM via  │                  │  list_tables  describe_table  │
+ │  backends.py) │                  │  run_sql      make_chart      │──► DuckDB (read-only)
  └───────────────┘                  │  schema://overview (resource) │
         ▲                           └───────────────────────────────┘
    CLI / eval harness                 ▲
@@ -27,12 +28,37 @@ python -m venv .venv                  # skip if .venv already exists
 pip install -e ".[dev]"
 python -m analyst.data                # builds data\shop.duckdb (--force to rebuild)
 
-ant auth login                        # or: copy .env.example to .env and set ANTHROPIC_API_KEY
+Copy-Item .env.example .env           # then put ONE key in .env (see Providers below)
 analyst "Which category had the biggest revenue drop in Q4 2024, and why?"
 analyst                               # interactive; remembers earlier questions
 ```
 
 Offline checks (no API key, no cost): `pytest` (builds the database automatically on a fresh clone).
+
+## Providers and keys
+
+Set one key in `.env` (or your shell) and the provider is detected. No flags needed.
+
+| Key | Provider | Default model |
+|---|---|---|
+| `ANTHROPIC_API_KEY` (or `ant auth login`) | Claude | `claude-opus-5-5` |
+| `OPENAI_API_KEY` | OpenAI | `gpt-4.1` |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Google Gemini | `gemini-2.5-flash` |
+| `GROQ_API_KEY` | Groq | `llama-3.3-70b-versatile` |
+| `OPENROUTER_API_KEY` | OpenRouter | `openai/gpt-4.1` |
+| `ANALYST_API_KEY` | any of the above, recognised by prefix (`sk-ant-`, `sk-or-`, `gsk_`, `AIza`, `sk-`) | |
+| none, `ANALYST_PROVIDER=ollama` | local Ollama | `llama3.1` |
+| `ANALYST_BASE_URL` + `ANALYST_MODEL` | any OpenAI-compatible server (vLLM, LM Studio, Together, ...) | |
+
+Override with `--provider`, `--model`, `ANALYST_PROVIDER` or `ANALYST_MODEL`. If a default model name is
+retired or your key can't use it, pass `--model` with one it can. Two protocols do all the work:
+the Anthropic Messages API, and the OpenAI Chat Completions protocol that most other providers speak.
+If several keys are set, the order is Anthropic, OpenAI, Gemini, Groq, OpenRouter; pin one with `ANALYST_PROVIDER`.
+
+Smaller or older models write worse SQL, so expect accuracy to vary by model. That is what the eval
+is for: run it on two providers and compare.
+
+The MCP server subprocess is started without any API keys in its environment.
 
 ## Safety design
 
@@ -58,7 +84,7 @@ Oct 2024, Electronics peaks Nov-Dec, Fashion has a high return rate, Home & Gard
 `src/analyst/evals/questions.py` holds 24 questions in 3 tiers (lookup, join/aggregate, multi-step),
 each with a gold SQL query. The gold SQL is executed to get ground truth, and SQL text is never compared.
 
-- **accuracy (headline):** a small judge model (`claude-haiku-5-5`) checks the agent's *final answer text*
+- **accuracy (headline):** a small judge model (a cheaper model from the same provider, or `ANALYST_JUDGE_MODEL`) checks the agent's *final answer text*
   against the gold result. This matches what a user experiences, and it does not penalise an agent that runs the full
   ranking and names the winner, or runs a sanity-check query last.
 - **data_found:** some query the agent ran returned exactly the gold result set (strict, order-insensitive,
@@ -68,13 +94,13 @@ each with a gold SQL query. The gold SQL is executed to get ground truth, and SQ
 ```powershell
 python -m analyst.evals.run --limit 3        # try 3 first; this spends real API credits
 python -m analyst.evals.run                  # all 24
-python -m analyst.evals.run --model claude-sonnet-5-5   # compare models
+python -m analyst.evals.run --provider openai --model gpt-4.1   # compare models and providers
 ```
 
 Results (accuracy by tier, average steps, latency, cost per question) are written to `evals/results/`.
 Record your numbers here once you have them:
 
-| Run | Model | Accuracy | data_found | T1 | T2 | T3 | Avg steps | Avg cost |
+| Run | Provider / model | Accuracy | data_found | T1 | T2 | T3 | Avg steps | Avg cost |
 |---|---|---|---|---|---|---|---|---|
 | baseline | | | | | | | | |
 
@@ -103,9 +129,11 @@ Claude Desktop (`claude_desktop_config.json`):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ANALYST_MODEL` | `claude-opus-5-5` | model for the agent and the eval |
+| `ANALYST_PROVIDER` | detected | `anthropic`, `openai`, `gemini`, `groq`, `openrouter`, `ollama`, `custom` |
+| `ANALYST_MODEL` | provider default | model for the agent |
+| `ANALYST_JUDGE_MODEL` | cheaper model of the provider | model that grades eval answers |
 | `ANALYST_MAX_STEPS` | `15` | max model turns per question |
-| `ANALYST_FALLBACKS` | `1` | `0` disables the server-side refusal fallback beta |
+| `ANALYST_FALLBACKS` | `1` | Claude only: `0` disables the server-side refusal fallback beta |
 | `ANALYST_DB` | `data/shop.duckdb` | point the server at another DuckDB file |
 
 ## Layout
@@ -116,7 +144,9 @@ src/analyst/
   sqlguard.py    layer 1: static SQL validation
   tools.py       tool logic (layer 2: read-only connection), no MCP dependency
   mcp_server.py  MCP server wrapping tools.py
-  agent.py       MCP client + Claude tool-runner loop
+  providers.py   key/provider detection
+  backends.py    Anthropic and OpenAI-compatible agent loops
+  agent.py       MCP client + provider-agnostic agent
   cli.py         `analyst` command
   evals/         questions, scoring, runner
 tests/           guard, tools, MCP over stdio, agent wiring, eval gold SQL

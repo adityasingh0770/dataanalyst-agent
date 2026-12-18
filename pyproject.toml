@@ -10,6 +10,7 @@ requires-python = ">=3.10"
 dependencies = [
     "anthropic[mcp]>=2.22",
     "mcp>=2,<3",
+    "openai>=2",
     "duckdb>=1.1",
     "sqlglot>=25",
     "pandas>=2",

@@ -11,17 +11,17 @@ def dummy_key(monkeypatch):
 
 
 async def test_agent_exposes_mcp_tools_as_claude_tools():
-    async with AnalystAgent() as agent:
+    async with AnalystAgent(provider="anthropic") as agent:
         assert set(agent.tool_names) == {"list_tables", "describe_table", "run_sql", "make_chart"}
-        run_sql = next(t for t in agent._tools if t.name == "run_sql")
+        run_sql = next(t for t in agent.backend.tools if t.name == "run_sql")
         schema = run_sql.to_dict()
         assert schema["name"] == "run_sql"
         assert "sql" in schema["input_schema"]["properties"]
 
 
 async def test_tool_call_through_sdk_wrapper_and_error_visibility():
-    async with AnalystAgent() as agent:
-        run_sql = next(t for t in agent._tools if t.name == "run_sql")
+    async with AnalystAgent(provider="anthropic") as agent:
+        run_sql = next(t for t in agent.backend.tools if t.name == "run_sql")
         ok = await run_sql.call({"sql": "SELECT COUNT(*) AS n FROM orders"})
         assert "n" in str(ok)
 

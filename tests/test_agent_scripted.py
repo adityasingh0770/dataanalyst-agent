@@ -70,7 +70,7 @@ async def test_full_loop_tools_history_and_accounting(fake_api):
         ([text("There are 14205 orders.")], "end_turn"),
         ([text("Same as before: 14205.")], "end_turn"),
     ]
-    async with AnalystAgent(max_steps=5) as agent:
+    async with AnalystAgent(provider="anthropic", max_steps=5) as agent:
         a = await agent.ask("How many orders are there?")
 
         assert a.text == "There are 14205 orders."
@@ -104,7 +104,7 @@ async def test_model_sees_why_a_query_was_rejected(fake_api):
         ([tool_use(1, "run_sql", sql="DROP TABLE orders")], "tool_use"),
         ([text("I can only run read-only queries.")], "end_turn"),
     ]
-    async with AnalystAgent(max_steps=5) as agent:
+    async with AnalystAgent(provider="anthropic", max_steps=5) as agent:
         a = await agent.ask("Delete all orders")
     (result,) = last_tool_results(fake_api.seen[1])
     assert result.get("is_error") is True
@@ -114,7 +114,7 @@ async def test_model_sees_why_a_query_was_rejected(fake_api):
 
 async def test_step_cap_ends_the_loop_without_a_final_answer(fake_api):
     fake_api.script = [([tool_use(i, "list_tables")], "tool_use") for i in range(1, 10)]
-    async with AnalystAgent(max_steps=3) as agent:
+    async with AnalystAgent(provider="anthropic", max_steps=3) as agent:
         a = await agent.ask("loop forever")
     assert len(a.steps) == 3
     assert a.text.startswith("(No final answer")
