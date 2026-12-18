@@ -72,6 +72,9 @@ def main() -> None:
         if "authentication method" in str(e):
             sys.exit(missing_credentials_message())
         raise
+    except (anthropic.RateLimitError, openai.RateLimitError):
+        sys.exit("Rate limit or quota reached (free tiers are small). Wait a minute and retry, "
+                 "check your plan's quota, or pick a different model with --model.")
     except (anthropic.NotFoundError, openai.NotFoundError) as e:
         sys.exit(f"The provider does not know that model or endpoint ({e}). "
                  "Set ANALYST_MODEL (or pass --model) to a model your key can use.")

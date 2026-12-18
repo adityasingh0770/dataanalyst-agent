@@ -18,9 +18,11 @@ class FakeChat(BaseHTTPRequestHandler):
     script: list = []   # one assistant message dict per expected request
     seen: list = []
     paths: list = []
+    auth: list = []
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeChat.auth.append(self.headers.get("Authorization"))
         FakeChat.seen.append(body)
         FakeChat.paths.append(self.path)
         message = FakeChat.script[len(FakeChat.seen) - 1]
@@ -44,7 +46,7 @@ class FakeChat(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def fake_chat(monkeypatch):
-    FakeChat.script, FakeChat.seen, FakeChat.paths = [], [], []
+    FakeChat.script, FakeChat.seen, FakeChat.paths, FakeChat.auth = [], [], [], []
     server = HTTPServer(("127.0.0.1", 0), FakeChat)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     # a generic OpenAI-compatible server, selected only through the environment
@@ -127,3 +129,28 @@ async def test_judge_completion_uses_the_judge_model(fake_chat, monkeypatch):
         text = await agent.complete("grade this")
     assert text.startswith("CORRECT")
     assert fake_chat.seen[0]["model"] == "judge-model"
+
+
+async def test_gemini_key_selects_gemini_and_survives_thought_signatures(fake_chat, monkeypatch):
+    """GEMINI_API_KEY alone picks Gemini. Only the endpoint is redirected to the fake server.
+    Gemini 3 returns a thought signature on tool calls and requires it echoed back."""
+    monkeypatch.delenv("ANALYST_MODEL", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeKey")
+    signed = {**tool_call(1, "list_tables"), "extra_content": {"google": {"thought_signature": "SIG123"}}}
+    fake_chat.script = [{"tool_calls": [signed]}, {"content": "Done."}]
+    async with AnalystAgent(max_steps=5) as agent:
+        assert (agent.provider, agent.model) == ("gemini", "gemini-2.5-flash")
+        a = await agent.ask("What tables exist?")
+    assert a.text == "Done."
+    assert fake_chat.auth[0] == "Bearer AIzaFakeKey"
+    echoed = next(m for m in fake_chat.seen[1]["messages"] if m["role"] == "assistant")
+    assert echoed["tool_calls"][0]["extra_content"] == {"google": {"thought_signature": "SIG123"}}
+
+
+async def test_tools_without_arguments_declare_no_parameters(fake_chat):
+    fake_chat.script = [{"content": "ok"}]
+    async with AnalystAgent() as agent:
+        await agent.ask("hi")
+    fns = {t["function"]["name"]: t["function"] for t in fake_chat.seen[0]["tools"]}
+    assert "parameters" not in fns["list_tables"]
+    assert "parameters" in fns["run_sql"]

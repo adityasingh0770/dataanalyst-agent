@@ -58,6 +58,11 @@ If several keys are set, the order is Anthropic, OpenAI, Gemini, Groq, OpenRoute
 Smaller or older models write worse SQL, so expect accuracy to vary by model. That is what the eval
 is for: run it on two providers and compare.
 
+**Gemini:** get a key from Google AI Studio and set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`). The agent talks to
+Gemini's OpenAI-compatible endpoint. It sends tools without empty or unsupported schema keys and echoes Gemini's
+"thought signatures" back on tool calls, as Gemini 3 models require. Free-tier rate limits are small, so the client
+retries with backoff (up to 6 times); a full 24-question eval may need a paid tier or `--limit`.
+
 The MCP server subprocess is started without any API keys in its environment.
 
 ## Safety design

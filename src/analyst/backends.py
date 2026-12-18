@@ -105,14 +105,18 @@ class AnthropicBackend(Backend):
 def simplify_schema(node: Any) -> Any:
     """Make an MCP/pydantic JSON schema acceptable to stricter OpenAI-compatible servers.
 
-    Drops 'title' annotations (but not a property that happens to be named title)
-    and collapses Optional[X], which pydantic emits as anyOf [X, null], into X.
+    Drops 'title' annotations (but not a property that happens to be named title),
+    '$schema' and boolean 'additionalProperties', and collapses Optional[X], which
+    pydantic emits as anyOf [X, null], into X.
     """
     if isinstance(node, list):
         return [simplify_schema(n) for n in node]
     if not isinstance(node, dict):
         return node
-    node = {k: simplify_schema(v) for k, v in node.items() if not (k == "title" and isinstance(v, str))}
+    node = {k: simplify_schema(v) for k, v in node.items()
+            if not (k == "title" and isinstance(v, str))
+            and not (k == "$schema" and isinstance(v, str))
+            and not (k == "additionalProperties" and isinstance(v, bool))}
     for key in ("anyOf", "oneOf"):
         options = node.get(key)
         if isinstance(options, list) and len(options) == 2:
@@ -127,20 +131,20 @@ def simplify_schema(node: Any) -> Any:
 class OpenAICompatBackend(Backend):
     def __init__(self, resolved: Resolved):
         super().__init__(resolved)
-        self.client = AsyncOpenAI(api_key=resolved.api_key, base_url=resolved.base_url)
+        # Free tiers (Gemini, Groq, ...) rate-limit hard; the SDK backs off and honours Retry-After.
+        self.client = AsyncOpenAI(api_key=resolved.api_key, base_url=resolved.base_url, max_retries=6)
         self.session: ClientSession | None = None
         self.tools: list[dict] = []
 
     async def setup(self, session, mcp_tools):
         self.session = session
-        self.tools = [{
-            "type": "function",
-            "function": {
-                "name": t.name,
-                "description": t.description or "",
-                "parameters": simplify_schema(getattr(t, "input_schema", None) or t.inputSchema),
-            },
-        } for t in mcp_tools]
+        self.tools = []
+        for t in mcp_tools:
+            fn: dict[str, Any] = {"name": t.name, "description": t.description or ""}
+            params = simplify_schema(getattr(t, "input_schema", None) or t.inputSchema)
+            if params.get("properties"):  # a tool with no arguments declares no parameters at all
+                fn["parameters"] = params
+            self.tools.append({"type": "function", "function": fn})
 
     async def _call_tool(self, name: str, args: dict) -> str:
         assert self.session is not None
@@ -167,11 +171,11 @@ class OpenAICompatBackend(Backend):
             if not calls:
                 out.text = (msg.content or "").strip()
                 return out
+            # Echo the calls back exactly as received, including provider extras: Gemini 3
+            # models return a thought signature (extra_content) that must come back with them.
             conv.append({
                 "role": "assistant", "content": msg.content,
-                "tool_calls": [{"id": c.id, "type": "function",
-                                "function": {"name": c.function.name, "arguments": c.function.arguments}}
-                               for c in calls],
+                "tool_calls": [c.model_dump(exclude_none=True) for c in calls],
             })
             for c in calls:
                 try:

@@ -94,3 +94,9 @@ def test_mcp_server_subprocess_never_receives_api_keys(monkeypatch):
     env = _server_env()
     assert not any("KEY" in k or "TOKEN" in k for k in env)
     assert env["ANALYST_DB"] == "x.duckdb"
+
+
+def test_simplify_schema_drops_dialect_keys_strict_servers_reject():
+    out = simplify_schema({"$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                           "additionalProperties": False, "properties": {"a": {"type": "string"}}})
+    assert out == {"type": "object", "properties": {"a": {"type": "string"}}}
